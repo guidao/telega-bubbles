@@ -1,0 +1,484 @@
+;;; telega-bubbles.el --- WeChat-style chat bubbles for telega  -*- lexical-binding: t -*-
+
+;; Copyright (C) 2026 guidao
+
+;; Author: guidao <https://github.com/guidao>
+;; Maintainer: guidao
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "27.1") (telega "0.8.0"))
+;; Keywords: communications, telega, convenience
+;; URL: https://github.com/guidao/telega-bubbles
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;;
+;; WeChat-style message bubbles for telega.el:
+;; - Outgoing: right-aligned, avatar on the right, no own name
+;; - Incoming: left-aligned, avatar on the left, name + time above bubble
+;; - Continuous messages share a unified bubble width
+;;
+;; Installation (manual):
+;;
+;;   (add-to-list 'load-path "/path/to/telega-bubbles")
+;;   (require 'telega-bubbles)
+;;   (telega-bubbles-mode 1)
+;;
+;; Or with use-package after telega loads:
+;;
+;;   (use-package telega-bubbles
+;;     :load-path "~/path/to/telega-bubbles"
+;;     :after telega
+;;     :config
+;;     (telega-bubbles-mode 1))
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'telega-core)
+(require 'telega-ins)
+(require 'telega-util)
+
+(declare-function telega-chatbuf--node-by-msg-id "telega-chat" (msg-id))
+(declare-function telega-msg-internal-p "telega-msg" (msg))
+(declare-function telega-msg-chat "telega-msg" (msg &optional offline-p))
+(declare-function telega-msg-sender "telega-msg" (msg))
+
+(defgroup telega-bubbles nil
+  "WeChat-style chat bubbles for telega messages."
+  :prefix "telega-bubbles-"
+  :group 'telega)
+
+(defconst telega-bubbles-out-spec
+  '((((class color) (background light))
+     :background "#dcefd4")
+    (((class color) (background dark))
+     :background "#2a3d2e")
+    (t :inherit telega-msg-heading))
+  "Face spec for outgoing bubbles.")
+
+(defconst telega-bubbles-in-spec
+  '((((class color) (background light))
+     :background "#f0f0f0")
+    (((class color) (background dark))
+     :background "#2c2c2e")
+    (t :inherit telega-msg-heading))
+  "Face spec for incoming bubbles.")
+
+(defface telega-bubbles-out
+  telega-bubbles-out-spec
+  "Background bubble face for outgoing messages.
+No `:box' — per-line boxes look like stacked rectangles."
+  :group 'telega-bubbles)
+
+(defface telega-bubbles-in
+  telega-bubbles-in-spec
+  "Background bubble face for incoming messages."
+  :group 'telega-bubbles)
+
+;; `defface' does not override an already-defined face on reload, so
+;; force the live face (and clear any stale :box) every time.
+(face-spec-set 'telega-bubbles-out
+               telega-bubbles-out-spec
+               'face-defface-spec)
+(face-spec-set 'telega-bubbles-in
+               telega-bubbles-in-spec
+               'face-defface-spec)
+(set-face-attribute 'telega-bubbles-out nil :box 'unspecified)
+(set-face-attribute 'telega-bubbles-in nil :box 'unspecified)
+
+(defcustom telega-bubbles-padding 1
+  "Horizontal padding (spaces) inside message bubble content.
+Vertical blank pad lines are not used (they look like extra empty rows)."
+  :type 'integer
+  :group 'telega-bubbles)
+
+(defvar telega-bubbles-mode nil
+  "Non-nil when WeChat-style bubbles are enabled.")
+
+(defvar telega-bubbles--default-inserter nil
+  "Saved value of `telega-inserter-for-msg-button'.")
+
+(defvar telega-bubbles--refreshing-group nil
+  "Non-nil while refreshing a consecutive-message group.")
+
+(defun telega-bubbles--make-pad (n)
+  "Return N non-breaking spaces so background padding is visible."
+  (make-string (max 0 n) (aref telega-symbol-nbsp 0)))
+
+(defun telega-bubbles--prepare-line (line)
+  "Copy LINE and drop layout props that would skew width."
+  (let ((s (substring line)))
+    (remove-text-properties 0 (length s)
+                            '(line-prefix nil wrap-prefix nil) s)
+    (string-trim-right s "[ \t]+")))
+
+(defun telega-bubbles--line-width (line)
+  "Return display width of LINE, including images."
+  (if (fboundp 'telega-window-string-width)
+      (telega-window-string-width line)
+    (string-width line)))
+
+(defun telega-bubbles--trim-lines (body)
+  "Split BODY into lines and drop trailing empties."
+  (let ((lines (split-string body "\n")))
+    (while (and lines (string-empty-p (car (last lines))))
+      (setq lines (butlast lines)))
+    (or lines '(""))))
+
+(defun telega-bubbles--available-width (awidth)
+  "Max bubble width that fits fill-column and current window."
+  (let* ((fill-w (max 10 (- telega-chat-fill-column awidth)))
+         (win (get-buffer-window nil t))
+         (win-w (when win
+                  (with-selected-window win
+                    (max 10 (- (window-body-width) awidth 1))))))
+    (if win-w (min fill-w win-w) fill-w)))
+
+(defun telega-bubbles--wrap-line (line width)
+  "Hard-wrap LINE into chunks each at most WIDTH columns.
+Avoids soft-wrap breaking bubble backgrounds."
+  (setq line (telega-bubbles--prepare-line line))
+  (cond
+   ((string-empty-p line) (list ""))
+   ((<= (string-width line) width) (list line))
+   (t
+    (let ((result ())
+          (start 0)
+          (len (length line)))
+      (while (< start len)
+        (let ((end start)
+              (col 0)
+              (break start))
+          (while (and (< end len)
+                      (<= (+ col (string-width (substring line end (1+ end))))
+                          width))
+            (let ((ch (aref line end)))
+              (setq col (+ col (string-width (substring line end (1+ end))))
+                    end (1+ end))
+              (when (memq ch '(?\s ?\t ?\x3000))
+                (setq break end))))
+          (when (= end start)
+            ;; Single unit wider than WIDTH (e.g. image): keep as-is.
+            (setq end (1+ start)))
+          (when (and (> break start) (< break end) (< end len))
+            (setq end break))
+          (push (substring line start end) result)
+          (setq start end)
+          (while (and (< start len) (memq (aref line start) '(?\s ?\t)))
+            (setq start (1+ start)))))
+      (nreverse result)))))
+
+(defun telega-bubbles--wrap-lines (lines width)
+  "Hard-wrap each of LINES to WIDTH columns."
+  (cl-mapcan (lambda (l) (telega-bubbles--wrap-line l width))
+             lines))
+
+(defun telega-bubbles--ins-stretch (end-col face)
+  "Insert faced stretch space extending background to END-COL."
+  (let ((align-to (if (display-graphic-p)
+                      (list (telega-chars-xwidth end-col))
+                    end-col)))
+    (telega-ins--with-props
+        (list 'face face
+              'rear-nonsticky '(display)
+              'display (list 'space :align-to align-to))
+      (telega-ins telega-symbol-nbsp))))
+
+(defun telega-bubbles--ins-bubble-row (line end-col face)
+  "Insert LINE inside FACE bubble, stretching background to END-COL."
+  (let* ((pad (max 0 telega-bubbles-padding))
+         (pad-s (telega-bubbles--make-pad pad))
+         (beg (point)))
+    (telega-ins pad-s)
+    (telega-ins line)
+    (telega-ins pad-s)
+    (telega-bubbles--ins-stretch end-col face)
+    (add-face-text-property beg (point) face 'append)))
+
+(defun telega-bubbles--gaps-workaround-p (chat)
+  "Return non-nil if CHAT should use avatar gaps workaround."
+  (telega-chat-match-p chat telega-avatar-workaround-gaps-for))
+
+(defun telega-bubbles--ins-avatar (avatar slice gaps-p)
+  "Insert AVATAR slice.
+When GAPS-P is non-nil, insert a single 2-line-tall image (slice 0)
+instead of two separate slices, matching `telega-ins--message0'."
+  (if (and gaps-p (zerop slice))
+      (telega-ins--image avatar (list 0 0 (telega-chars-xheight 2)))
+    (telega-ins--image avatar slice)))
+
+(cl-defun telega-bubbles--ins-body (msg chat sender fwd-info
+                                          &key no-header addon-header-inserter)
+  "Insert MSG body without avatar."
+  (unless no-header
+    (telega-ins--message-header msg chat sender addon-header-inserter))
+  (when fwd-info
+    (telega-ins--msg-fwd-info-inline msg fwd-info
+      :sender (when (telega-replies-p chat)
+                (telega--fwd-info-source-chat fwd-info))))
+  (telega-ins--msg-reply-inline msg)
+  (telega-ins--msg-summary-inline msg)
+  (telega-ins--msg-translation-inline msg)
+  (telega-ins--with-props '(:message-content t)
+    (telega-ins--content msg))
+  (telega-ins-from-newline
+   (telega-ins--msg-sending-state-failed msg))
+  (when (telega-msg-match-p msg telega-msg-temex-show-reactions)
+    (telega-ins-from-newline
+     (if (telega-msg-match-p msg '(chat saved-messages))
+         (telega-ins--msg-saved-messages-tags msg)
+       (telega-ins--msg-reaction-list msg))))
+  (telega-ins-from-newline
+   (telega-ins--reply-markup msg))
+  (telega-ins-from-newline
+   (telega-ins--msg-comments msg)))
+
+(defun telega-bubbles--groupable-p (msg1 msg2)
+  "Return non-nil if MSG1 and MSG2 would be grouped by telega."
+  (and msg1 msg2
+       (not (telega-msg-internal-p msg1))
+       (not (telega-msg-internal-p msg2))
+       (not (telega-msg-special-p msg1))
+       (not (telega-msg-special-p msg2))
+       (telega-msg-match-p msg1 `(chat ,telega-chat-group-messages-for))
+       (equal (plist-get msg1 :sender_id) (plist-get msg2 :sender_id))
+       (< (abs (- (plist-get msg1 :date) (plist-get msg2 :date)))
+          telega-chat-group-messages-timespan)))
+
+(defun telega-bubbles--group-messages (msg)
+  "Return consecutive grouped messages including MSG (oldest first)."
+  (if (or (not (bound-and-true-p telega-chatbuf--ewoc))
+          (telega-msg-internal-p msg))
+      (list msg)
+    (let* ((node (telega-chatbuf--node-by-msg-id (plist-get msg :id)))
+           (msgs (list msg)))
+      (if (null node)
+          msgs
+        ;; Walk older messages.
+        (let ((n (ewoc-prev telega-chatbuf--ewoc node))
+              (cur msg))
+          (while n
+            (let ((m (ewoc-data n)))
+              (if (telega-bubbles--groupable-p m cur)
+                  (progn
+                    (push m msgs)
+                    (setq cur m
+                          n (ewoc-prev telega-chatbuf--ewoc n)))
+                (setq n nil)))))
+        ;; Walk newer messages.
+        (let ((n (ewoc-next telega-chatbuf--ewoc node))
+              (cur msg))
+          (while n
+            (let ((m (ewoc-data n)))
+              (if (telega-bubbles--groupable-p cur m)
+                  (progn
+                    (setq msgs (nconc msgs (list m))
+                          cur m
+                          n (ewoc-next telega-chatbuf--ewoc n)))
+                (setq n nil)))))
+        msgs))))
+
+(defun telega-bubbles--msg-natural-width (msg &optional max-w)
+  "Return natural bubble width for MSG content (with padding).
+Hard-wrap to MAX-W so long lines do not exceed the screen."
+  (let* ((chat (telega-msg-chat msg))
+         (telega-msg--current msg)
+         (fwd-info (plist-get msg :forward_info))
+         (sender (if (and (telega-replies-p chat) fwd-info)
+                     (telega--msg-origin-sender
+                      (plist-get fwd-info :origin))
+                   (telega-msg-sender msg)))
+         (avatar (telega-msg-sender-avatar-image sender))
+         (awidth (if (and telega-chat-show-avatars avatar)
+                     (length (telega-image--telega-text avatar 1))
+                   0))
+         (max-w (or max-w (telega-bubbles--available-width awidth)))
+         (pad (max 0 telega-bubbles-padding))
+         (inner-w (max 1 (- max-w (* 2 pad))))
+         (body (let ((telega-chat-fill-column max-w))
+                 (telega-ins--as-string
+                  (telega-bubbles--ins-body msg chat sender fwd-info
+                    :no-header t))))
+         (lines (telega-bubbles--wrap-lines
+                 (mapcar #'telega-bubbles--prepare-line
+                         (telega-bubbles--trim-lines body))
+                 inner-w))
+         (widths (mapcar (lambda (l)
+                           (+ (string-width l) (* 2 pad)))
+                         lines)))
+    (min max-w (apply #'max 1 widths))))
+
+(defun telega-bubbles--group-max-width (msg &optional max-w)
+  "Max natural bubble width among consecutive grouped messages of MSG.
+Never exceeds MAX-W (screen/fill available width)."
+  (let* ((avatar (telega-msg-sender-avatar-image (telega-msg-sender msg)))
+         (awidth (if (and telega-chat-show-avatars avatar)
+                     (length (telega-image--telega-text avatar 1))
+                   0))
+         (max-w (or max-w (telega-bubbles--available-width awidth))))
+    (min max-w
+         (apply #'max 1
+                (mapcar (lambda (m)
+                          (telega-bubbles--msg-natural-width m max-w))
+                        (telega-bubbles--group-messages msg))))))
+
+(defun telega-bubbles--sync-group-width (msg group-width)
+  "Invalidate other messages in MSG's group if GROUP-WIDTH changed."
+  (unless telega-bubbles--refreshing-group
+    (let ((telega-bubbles--refreshing-group t))
+      (dolist (m (telega-bubbles--group-messages msg))
+        (let ((old (plist-get m :telega-bubbles-group-width)))
+          (plist-put m :telega-bubbles-group-width group-width)
+          (when (and (not (eq m msg))
+                     (or (null old) (/= old group-width)))
+            (when-let ((node (and (bound-and-true-p telega-chatbuf--ewoc)
+                                  (telega-chatbuf--node-by-msg-id
+                                   (plist-get m :id)))))
+              (ewoc-invalidate telega-chatbuf--ewoc node))))))))
+
+(cl-defun telega-bubbles--ins-bubble
+    (msg &key no-header sender addon-header-inserter outgoing)
+  "Insert MSG as a bubble.  OUTGOING non-nil means right side."
+  (let* ((chat (telega-msg-chat msg))
+         (telega-msg--current msg)
+         (fwd-info (plist-get msg :forward_info))
+         (sender (or sender
+                     (if (and (telega-replies-p chat) fwd-info)
+                         (telega--msg-origin-sender
+                          (plist-get fwd-info :origin))
+                       (telega-msg-sender msg))))
+         (avatar (telega-msg-sender-avatar-image sender))
+         ;; Consecutive grouping: only the first message shows avatar
+         ;; (incoming left / outgoing right).  Follow-ups get :no-header.
+         (show-avatar-p (and telega-chat-show-avatars avatar (not no-header)))
+         ;; Still reserve avatar column so grouped bubbles stay aligned.
+         (awidth (if (and telega-chat-show-avatars avatar)
+                     (length (telega-image--telega-text avatar 1))
+                   0))
+         (gaps-p (telega-bubbles--gaps-workaround-p chat))
+         (content-width (telega-bubbles--available-width awidth))
+         (show-name-p (and (not outgoing)
+                           (or addon-header-inserter (not no-header))))
+         (bubble-face (if outgoing
+                          'telega-bubbles-out
+                        'telega-bubbles-in))
+         (pad (max 0 telega-bubbles-padding))
+         ;; Cap by screen, then take max across consecutive group.
+         (bubble-w (telega-bubbles--group-max-width msg content-width))
+         (inner-w (max 1 (- bubble-w (* 2 pad))))
+         (body (let ((telega-chat-fill-column content-width))
+                 (telega-ins--as-string
+                  (telega-bubbles--ins-body msg chat sender fwd-info
+                    ;; Name is rendered separately for incoming.
+                    :no-header (if addon-header-inserter no-header t)
+                    :addon-header-inserter addon-header-inserter))))
+         ;; Hard-wrap so no soft-wrapped visual lines break the bubble.
+         (lines (telega-bubbles--wrap-lines
+                 (mapcar #'telega-bubbles--prepare-line
+                         (telega-bubbles--trim-lines body))
+                 inner-w))
+         (start-col (if outgoing
+                        (max 0 (- content-width bubble-w))
+                      awidth))
+         (end-col (+ start-col bubble-w))
+         ;; Avatar slices emitted.  With gaps-p, a single 2-line image
+         ;; sets this to 2 immediately.
+         (ava-i 0)
+         (row 0))
+
+    (plist-put msg :telega-bubbles-group-width bubble-w)
+    (telega-bubbles--sync-group-width msg bubble-w)
+
+    ;; Incoming: [ava] Name time  then bubble...
+    ;; With gaps workaround, full 2-line avatar sits on the name line.
+    (when show-name-p
+      (when show-avatar-p
+        (telega-bubbles--ins-avatar avatar 0 gaps-p)
+        (setq ava-i (if gaps-p 2 1)))
+      (telega-ins--msg-sender sender :with-username-p nil)
+      (when-let ((date (or (telega--tl-get msg :scheduling_state :send_date)
+                           (plist-get msg :date))))
+        (telega-ins--with-face 'telega-shadow
+          (telega-ins " ")
+          (telega-ins--date date)))
+      (telega-ins "\n"))
+
+    (dolist (line lines)
+      (when (> row 0)
+        (telega-ins "\n"))
+      (if outgoing
+          (progn
+            (when (> start-col 0)
+              (telega-ins--move-to-column start-col))
+            (telega-bubbles--ins-bubble-row line end-col bubble-face)
+            (when (and show-avatar-p (< ava-i 2))
+              (telega-ins--move-to-column content-width)
+              (telega-bubbles--ins-avatar avatar ava-i gaps-p)
+              (setq ava-i (if gaps-p 2 (1+ ava-i)))))
+        (progn
+          (cond
+           ((and show-avatar-p (< ava-i 2))
+            (telega-bubbles--ins-avatar avatar ava-i gaps-p)
+            (setq ava-i (if gaps-p 2 (1+ ava-i))))
+           ((> awidth 0)
+            (telega-ins (telega-bubbles--make-pad awidth))))
+          (telega-bubbles--ins-bubble-row line end-col bubble-face)))
+      (setq row (1+ row)))
+
+    ;; Only needed without gaps workaround (two 1-line slices).
+    (while (and show-avatar-p (not gaps-p) (< ava-i 2))
+      (telega-ins "\n")
+      (if outgoing
+          (progn
+            (telega-ins--move-to-column content-width)
+            (telega-ins--image avatar ava-i))
+        (telega-ins--image avatar ava-i))
+      (setq ava-i (1+ ava-i))))
+  t)
+
+(cl-defun telega-bubbles-ins-message (msg &rest args)
+  "Inserter: bubble layout for normal messages, default for special."
+  (declare (indent 1))
+  ;; Use (is-outgoing t) so pending/sending messages stay on the right.
+  ;; Plain `is-outgoing' is nil while `:sending_state' is set, which
+  ;; caused a left-then-right jump after send succeeds.
+  (let ((outgoing (telega-msg-match-p msg '(is-outgoing t))))
+    (cond
+     ((telega-msg-special-p msg)
+      (apply #'telega-ins--message msg args))
+     ((telega-msg-marked-p msg)
+      (telega-ins--line-wrap-prefix (telega-symbol 'mark)
+        (apply #'telega-bubbles--ins-bubble msg
+               (append args (list :outgoing outgoing)))))
+     (t
+      (apply #'telega-bubbles--ins-bubble msg
+             (append args (list :outgoing outgoing)))))))
+
+;;;###autoload
+(defun telega-bubbles-mode (&optional arg)
+  "Toggle WeChat-style bubbles in telega.
+With ARG, enable if positive, disable otherwise."
+  (interactive (list (or current-prefix-arg 'toggle)))
+  (let ((enable (if (eq arg 'toggle)
+                    (not telega-bubbles-mode)
+                  (> (prefix-numeric-value arg) 0))))
+    (if enable
+        (progn
+          (unless telega-bubbles--default-inserter
+            (setq telega-bubbles--default-inserter
+                  telega-inserter-for-msg-button))
+          (setq telega-inserter-for-msg-button
+                #'telega-bubbles-ins-message
+                telega-bubbles-mode t))
+      (when telega-bubbles--default-inserter
+        (setq telega-inserter-for-msg-button
+              telega-bubbles--default-inserter))
+      (setq telega-bubbles-mode nil))
+    (when (called-interactively-p 'any)
+      (message "telega-bubbles-mode %s"
+               (if telega-bubbles-mode "enabled" "disabled")))
+    telega-bubbles-mode))
+
+(provide 'telega-bubbles)
+
+;;; telega-bubbles.el ends here
