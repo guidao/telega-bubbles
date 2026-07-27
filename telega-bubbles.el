@@ -257,28 +257,6 @@ instead of two separate slices, matching `telega-ins--message0'."
       (telega-ins--image avatar (list 0 0 (telega-chars-xheight 2)))
     (telega-ins--image avatar slice)))
 
-(defun telega-bubbles--ins-avatar-out (avatar)
-  "Insert intact 2-line AVATAR raised by one line.
-
-Outgoing bubbles put this on the first bubble row: raising by 1 line
-makes bubble top meet avatar middle, without splitting the image into
-two slices (which cracks when the bubble row has different line height)."
-  (let* ((h (telega-chars-xheight 2))
-         (text (or (telega-image--telega-text avatar 0)
-                   (and (display-graphic-p (telega-x-frame))
-                        (make-string
-                         (ceiling (car (image-size avatar nil
-                                                   (telega-x-frame))))
-                         ?X))
-                   "XX"))
-         (spec (list (list 'raise 1.0)
-                     (list 'slice 0 0 1.0 h)
-                     avatar)))
-    (telega-ins--with-props
-        (list 'rear-nonsticky '(display)
-              'display spec)
-      (telega-ins text))))
-
 (cl-defun telega-bubbles--ins-body (msg chat sender fwd-info
                                           &key no-header addon-header-inserter)
   "Insert MSG body without avatar."
@@ -480,8 +458,7 @@ Never exceeds MAX-W (screen/fill available width)."
     (telega-bubbles--sync-group-width msg bubble-w)
 
     ;; Incoming: [ava] Name time  then bubble...
-    ;; With gaps workaround, full 2-line avatar sits on the name line
-    ;; so bubble top meets avatar bottom.
+    ;; With gaps workaround, full 2-line avatar sits on the name line.
     (when show-name-p
       (when show-avatar-p
         (telega-bubbles--ins-avatar avatar 0 gaps-p)
@@ -494,9 +471,8 @@ Never exceeds MAX-W (screen/fill available width)."
           (telega-ins--date date)))
       (telega-ins "\n"))
 
-    ;; Outgoing: blank line above so a raised 2-line avatar has room
-    ;; for its upper half (also keeps distance from the previous msg).
-    (when (and outgoing show-avatar-p)
+    ;; Outgoing: blank line above the first bubble of a group.
+    (when (and outgoing (not no-header))
       (telega-ins "\n"))
 
     (dolist (line lines)
@@ -507,11 +483,10 @@ Never exceeds MAX-W (screen/fill available width)."
             (when (> start-col 0)
               (telega-ins--move-to-column start-col))
             (telega-bubbles--ins-bubble-row line end-col bubble-face)
-            ;; Intact 2-line image raised by 1 → middle align, no crack.
-            (when (and show-avatar-p (zerop row) (< ava-i 2))
+            (when (and show-avatar-p (< ava-i 2))
               (telega-ins--move-to-column content-width)
-              (telega-bubbles--ins-avatar-out avatar)
-              (setq ava-i 2)))
+              (telega-bubbles--ins-avatar avatar ava-i gaps-p)
+              (setq ava-i (if gaps-p 2 (1+ ava-i)))))
         (progn
           (cond
            ((and show-avatar-p (< ava-i 2))
@@ -522,11 +497,14 @@ Never exceeds MAX-W (screen/fill available width)."
           (telega-bubbles--ins-bubble-row line end-col bubble-face)))
       (setq row (1+ row)))
 
-    ;; Remaining avatar slices for incoming without gaps-p.
-    (while (and show-avatar-p (not gaps-p) (not outgoing) (< ava-i 2))
-      (telega-ins--with-props '(line-height t)
-        (telega-ins "\n"))
-      (telega-ins--image avatar ava-i)
+    ;; Only needed without gaps workaround (two 1-line slices).
+    (while (and show-avatar-p (not gaps-p) (< ava-i 2))
+      (telega-ins "\n")
+      (if outgoing
+          (progn
+            (telega-ins--move-to-column content-width)
+            (telega-ins--image avatar ava-i))
+        (telega-ins--image avatar ava-i))
       (setq ava-i (1+ ava-i))))
   t)
 
