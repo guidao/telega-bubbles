@@ -101,6 +101,56 @@ Vertical blank pad lines are not used (they look like extra empty rows)."
 (defvar telega-bubbles--refreshing-group nil
   "Non-nil while refreshing a consecutive-message group.")
 
+(defvar telega-bubbles--recenter-timer nil
+  "Idle timer to recenter chatbuf prompt after layout settles.")
+
+(defcustom telega-bubbles-recenter-bottom-arg -2
+  "Argument to `recenter' when revealing the chatbuf input.
+More negative leaves more space above the mode-line (helps with
+tall doom-modeline).  Default -2 is safer than telega's -1."
+  :type 'integer
+  :group 'telega-bubbles)
+
+(defun telega-bubbles--ensure-prompt-visible (&optional buffer)
+  "If BUFFER input is off-screen near EOB, jump to it and recenter.
+Uses the same \"near prompt\" heuristic as telega (< 2000 chars from
+`point-max').  Does nothing when scrolled up reading older history."
+  (let ((buf (or buffer (current-buffer))))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when-let ((win (get-buffer-window buf)))
+          (with-selected-window win
+            (when (and (derived-mode-p 'telega-chat-mode)
+                       (bound-and-true-p telega-chatbuf--input-marker)
+                       ;; Near bottom (or already at prompt).
+                       (or (<= telega-chatbuf--input-marker (point))
+                           (< (- (point-max) (point)) 2000))
+                       (not (pos-visible-in-window-p
+                             telega-chatbuf--input-marker win)))
+              (goto-char telega-chatbuf--input-marker)
+              (recenter telega-bubbles-recenter-bottom-arg))))))))
+
+(defun telega-bubbles--maybe-recenter-prompt (&rest _)
+  "Schedule ensuring chatbuf input is visible after display settles."
+  (when (and telega-bubbles-mode
+             (or (derived-mode-p 'telega-chat-mode)
+                 ;; After `telega-chat--pop-to-buffer' current buffer is chat.
+                 (and (buffer-live-p (current-buffer))
+                      (with-current-buffer (current-buffer)
+                        (derived-mode-p 'telega-chat-mode)))))
+    (when (timerp telega-bubbles--recenter-timer)
+      (cancel-timer telega-bubbles--recenter-timer))
+    (let ((buf (current-buffer)))
+      ;; Immediate idle pass, then a short follow-up after images/footer.
+      (setq telega-bubbles--recenter-timer
+            (run-with-idle-timer
+             0 nil
+             (lambda (b)
+               (telega-bubbles--ensure-prompt-visible b)
+               (run-with-timer
+                0.15 nil #'telega-bubbles--ensure-prompt-visible b))
+             buf)))))
+
 (defun telega-bubbles--make-pad (n)
   "Return N non-breaking spaces so background padding is visible."
   (make-string (max 0 n) (aref telega-symbol-nbsp 0)))
@@ -487,7 +537,18 @@ With ARG, enable if positive, disable otherwise."
                   telega-inserter-for-msg-button))
           (setq telega-inserter-for-msg-button
                 #'telega-bubbles-ins-message
-                telega-bubbles-mode t))
+                telega-bubbles-mode t)
+          (advice-add 'telega-chatbuf--switch-in :after
+                      #'telega-bubbles--maybe-recenter-prompt)
+          (advice-add 'telega-chat--pop-to-buffer :after
+                      #'telega-bubbles--maybe-recenter-prompt))
+      (advice-remove 'telega-chatbuf--switch-in
+                     #'telega-bubbles--maybe-recenter-prompt)
+      (advice-remove 'telega-chat--pop-to-buffer
+                     #'telega-bubbles--maybe-recenter-prompt)
+      (when (timerp telega-bubbles--recenter-timer)
+        (cancel-timer telega-bubbles--recenter-timer)
+        (setq telega-bubbles--recenter-timer nil))
       (when telega-bubbles--default-inserter
         (setq telega-inserter-for-msg-button
               telega-bubbles--default-inserter))
