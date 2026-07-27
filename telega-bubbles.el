@@ -458,7 +458,8 @@ Never exceeds MAX-W (screen/fill available width)."
     (telega-bubbles--sync-group-width msg bubble-w)
 
     ;; Incoming: [ava] Name time  then bubble...
-    ;; With gaps workaround, full 2-line avatar sits on the name line.
+    ;; With gaps workaround, full 2-line avatar sits on the name line
+    ;; so bubble top meets avatar bottom.
     (when show-name-p
       (when show-avatar-p
         (telega-bubbles--ins-avatar avatar 0 gaps-p)
@@ -471,6 +472,16 @@ Never exceeds MAX-W (screen/fill available width)."
           (telega-ins--date date)))
       (telega-ins "\n"))
 
+    ;; Outgoing: slice 0 alone above, slice 1 beside first bubble row
+    ;; → bubble top aligns with avatar middle.  Always use 1-line slices
+    ;; here (even with gaps-p); a 2-line image above would push the
+    ;; bubble to the avatar bottom.
+    (when (and outgoing show-avatar-p)
+      (telega-ins--move-to-column content-width)
+      (telega-ins--image avatar 0)
+      (setq ava-i 1)
+      (telega-ins "\n"))
+
     (dolist (line lines)
       (when (> row 0)
         (telega-ins "\n"))
@@ -479,10 +490,10 @@ Never exceeds MAX-W (screen/fill available width)."
             (when (> start-col 0)
               (telega-ins--move-to-column start-col))
             (telega-bubbles--ins-bubble-row line end-col bubble-face)
-            (when (and show-avatar-p (< ava-i 2))
+            (when (and show-avatar-p (< ava-i 2) (zerop row))
               (telega-ins--move-to-column content-width)
-              (telega-bubbles--ins-avatar avatar ava-i gaps-p)
-              (setq ava-i (if gaps-p 2 (1+ ava-i)))))
+              (telega-ins--image avatar ava-i)
+              (setq ava-i (1+ ava-i))))
         (progn
           (cond
            ((and show-avatar-p (< ava-i 2))
