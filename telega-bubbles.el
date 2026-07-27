@@ -233,17 +233,35 @@ instead of two separate slices, matching `telega-ins--message0'."
   (telega-ins-from-newline
    (telega-ins--msg-comments msg)))
 
+(defun telega-bubbles--header-string (msg)
+  "Return trimmed message header string used by telega for grouping."
+  (string-trim-right
+   (telega-ins--as-string
+    (telega-ins--message-header msg))
+   (rx (1+ (or " " "\n")))))
+
 (defun telega-bubbles--groupable-p (msg1 msg2)
-  "Return non-nil if MSG1 and MSG2 would be grouped by telega."
+  "Return non-nil if older MSG1 and newer MSG2 would be grouped by telega.
+
+Matches `telega-chatbuf-msg--pp-inserter': same media album, or same
+sender within `telega-chat-group-messages-timespan' with matching headers."
   (and msg1 msg2
        (not (telega-msg-internal-p msg1))
        (not (telega-msg-internal-p msg2))
        (not (telega-msg-special-p msg1))
        (not (telega-msg-special-p msg2))
-       (telega-msg-match-p msg1 `(chat ,telega-chat-group-messages-for))
-       (equal (plist-get msg1 :sender_id) (plist-get msg2 :sender_id))
-       (< (abs (- (plist-get msg1 :date) (plist-get msg2 :date)))
-          telega-chat-group-messages-timespan)))
+       (or
+        ;; Media album grouping.
+        (let ((album-id (plist-get msg2 :media_album_id)))
+          (and (not (telega-zerop album-id))
+               (equal album-id (plist-get msg1 :media_album_id))))
+        ;; Sender + timespan + header prefix (telega's check).
+        (and (telega-msg-match-p msg2 `(chat ,telega-chat-group-messages-for))
+             (equal (plist-get msg1 :sender_id) (plist-get msg2 :sender_id))
+             (< (- (plist-get msg2 :date) (plist-get msg1 :date))
+                telega-chat-group-messages-timespan)
+             (string-prefix-p (telega-bubbles--header-string msg2)
+                              (telega-bubbles--header-string msg1))))))
 
 (defun telega-bubbles--group-messages (msg)
   "Return consecutive grouped messages including MSG (oldest first)."
