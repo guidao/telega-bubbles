@@ -162,11 +162,30 @@ Uses the same \"near prompt\" heuristic as telega (< 2000 chars from
                             '(line-prefix nil wrap-prefix nil) s)
     (string-trim-right s "[ \t]+")))
 
-(defun telega-bubbles--line-width (line)
-  "Return display width of LINE, including images."
+(defun telega-bubbles--line-width (line &optional from to)
+  "Return display width of LINE between FROM and TO, including images."
   (if (fboundp 'telega-window-string-width)
-      (telega-window-string-width line)
-    (string-width line)))
+      (telega-window-string-width line from to)
+    (string-width (if (or from to)
+                      (substring line from to)
+                    line))))
+
+(defun telega-bubbles--line-fit-end (line start width)
+  "Return largest end position in LINE fitting WIDTH columns from START.
+At least one character is returned when START is before the end of LINE."
+  (let ((low start)
+        (high (length line)))
+    ;; Display properties (notably quote/code icons) make `string-width'
+    ;; inaccurate.  Binary search keeps the precise pixel-based width
+    ;; calculation from becoming quadratic on long lines.
+    (while (< low high)
+      (let ((mid (/ (+ low high 1) 2)))
+        (if (<= (telega-bubbles--line-width line start mid) width)
+            (setq low mid)
+          (setq high (1- mid)))))
+    (if (= low start)
+        (min (1+ start) (length line))
+      low)))
 
 (defun telega-bubbles--trim-lines (body)
   "Split BODY into lines and drop trailing empties."
@@ -190,26 +209,20 @@ Avoids soft-wrap breaking bubble backgrounds."
   (setq line (telega-bubbles--prepare-line line))
   (cond
    ((string-empty-p line) (list ""))
-   ((<= (string-width line) width) (list line))
+   ((<= (telega-bubbles--line-width line) width) (list line))
    (t
     (let ((result ())
           (start 0)
           (len (length line)))
       (while (< start len)
-        (let ((end start)
-              (col 0)
-              (break start))
-          (while (and (< end len)
-                      (<= (+ col (string-width (substring line end (1+ end))))
-                          width))
-            (let ((ch (aref line end)))
-              (setq col (+ col (string-width (substring line end (1+ end))))
-                    end (1+ end))
-              (when (memq ch '(?\s ?\t ?\x3000))
-                (setq break end))))
-          (when (= end start)
-            ;; Single unit wider than WIDTH (e.g. image): keep as-is.
-            (setq end (1+ start)))
+        (let* ((end (telega-bubbles--line-fit-end line start width))
+               (scan end)
+               (break start))
+          ;; Prefer the last word boundary before the hard width limit.
+          (while (and (> scan start) (= break start))
+            (setq scan (1- scan))
+            (when (memq (aref line scan) '(?\s ?\t ?\x3000))
+              (setq break (1+ scan))))
           (when (and (> break start) (< break end) (< end len))
             (setq end break))
           (push (substring line start end) result)
@@ -372,7 +385,7 @@ Hard-wrap to MAX-W so long lines do not exceed the screen."
                          (telega-bubbles--trim-lines body))
                  inner-w))
          (widths (mapcar (lambda (l)
-                           (+ (string-width l) (* 2 pad)))
+                           (+ (telega-bubbles--line-width l) (* 2 pad)))
                          lines)))
     (min max-w (apply #'max 1 widths))))
 
