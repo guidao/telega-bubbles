@@ -42,6 +42,7 @@
 (declare-function telega-msg-internal-p "telega-msg" (msg))
 (declare-function telega-msg-chat "telega-msg" (msg &optional offline-p))
 (declare-function telega-msg-sender "telega-msg" (msg))
+(declare-function telega-msg-marked-p "telega-msg" (msg))
 
 (defgroup telega-bubbles nil
   "WeChat-style chat bubbles for telega messages."
