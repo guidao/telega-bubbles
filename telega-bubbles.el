@@ -44,6 +44,8 @@
 (declare-function telega-msg-sender "telega-msg" (msg))
 (declare-function telega-msg-marked-p "telega-msg" (msg))
 
+(defvar telega-chatbuf--ewoc)
+
 (defgroup telega-bubbles nil
   "WeChat-style chat bubbles for telega messages."
   :prefix "telega-bubbles-"
@@ -101,6 +103,12 @@ Vertical blank pad lines are not used (they look like extra empty rows)."
 
 (defvar telega-bubbles--refreshing-group nil
   "Non-nil while refreshing a consecutive-message group.")
+
+(defvar-local telega-bubbles--pending-group-refresh-ids nil
+  "Message ids queued for a deferred group-width refresh.")
+
+(defvar-local telega-bubbles--group-refresh-timer nil
+  "Timer used to refresh grouped messages outside the EWOC printer.")
 
 (defvar telega-bubbles--recenter-timer nil
   "Idle timer to recenter chatbuf prompt after layout settles.")
@@ -404,19 +412,49 @@ Never exceeds MAX-W (screen/fill available width)."
                           (telega-bubbles--msg-natural-width m max-w))
                         (telega-bubbles--group-messages msg))))))
 
+(defun telega-bubbles--flush-group-refresh (buffer)
+  "Refresh grouped messages queued in BUFFER.
+This runs from a timer so it cannot re-enter the EWOC pretty printer."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq telega-bubbles--group-refresh-timer nil)
+      (let ((ids (prog1 telega-bubbles--pending-group-refresh-ids
+                   (setq telega-bubbles--pending-group-refresh-ids nil)))
+            (telega-bubbles--refreshing-group t))
+        (when (and telega-bubbles-mode
+                   (derived-mode-p 'telega-chat-mode)
+                   (bound-and-true-p telega-chatbuf--ewoc))
+          (with-telega-buffer-modify
+           (telega-save-excursion
+             (dolist (id ids)
+               (when-let* ((node (telega-chatbuf--node-by-msg-id id)))
+                 (ewoc-invalidate telega-chatbuf--ewoc node))))))))))
+
+(defun telega-bubbles--schedule-group-refresh (ids)
+  "Queue message IDS for refresh after the current EWOC render."
+  (dolist (id ids)
+    (cl-pushnew id telega-bubbles--pending-group-refresh-ids :test #'equal))
+  (unless (timerp telega-bubbles--group-refresh-timer)
+    (setq telega-bubbles--group-refresh-timer
+          (run-with-timer 0 nil #'telega-bubbles--flush-group-refresh
+                          (current-buffer)))))
+
 (defun telega-bubbles--sync-group-width (msg group-width)
-  "Invalidate other messages in MSG's group if GROUP-WIDTH changed."
+  "Update MSG's group width and defer refreshing changed peers.
+Refreshing synchronously here would re-enter the EWOC pretty printer and can
+move a message past the chat input marker, making telega save it as a draft."
   (unless telega-bubbles--refreshing-group
-    (let ((telega-bubbles--refreshing-group t))
+    (let (refresh-ids)
       (dolist (m (telega-bubbles--group-messages msg))
         (let ((old (plist-get m :telega-bubbles-group-width)))
           (plist-put m :telega-bubbles-group-width group-width)
           (when (and (not (eq m msg))
-                     (or (null old) (/= old group-width)))
-            (when-let ((node (and (bound-and-true-p telega-chatbuf--ewoc)
-                                  (telega-chatbuf--node-by-msg-id
-                                   (plist-get m :id)))))
-              (ewoc-invalidate telega-chatbuf--ewoc node))))))))
+                     (or (null old) (/= old group-width))
+                     (bound-and-true-p telega-chatbuf--ewoc)
+                     (telega-chatbuf--node-by-msg-id (plist-get m :id)))
+            (push (plist-get m :id) refresh-ids))))
+      (when refresh-ids
+        (telega-bubbles--schedule-group-refresh refresh-ids)))))
 
 (cl-defun telega-bubbles--ins-bubble
     (msg &key no-header sender addon-header-inserter outgoing)
